@@ -23,6 +23,226 @@
 #include <dxgi.h>
 #include <d3d10.h>
 
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Arcade GDX: D3D10 2D rendering workaround (issue #40).
+ * Adapted from the point-primitive workaround in windowsloader, copyright
+ * (C) 2026 Benjamin Maurin (njz3), GPL-3.0-only, commit f9f5787:
+ * https://github.com/njz3/windowsloader/commit/f9f5787
+ *
+ * Include in video.c after the existing Direct3D and hook headers. No new
+ * libraries or compilation units are required. No game assets are modified.
+ */
+#ifndef AGDX_D3D10_POINT_FIX_H
+#define AGDX_D3D10_POINT_FIX_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* The DXBC container and shader tokens are little-endian. Read without
+ * assuming alignment. The parser is independently testable on any platform. */
+static uint32_t agdx_dxbc_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int agdx_shader_takes_points(const void *bytecode, size_t size)
+{
+    const unsigned char *b = (const unsigned char *)bytecode;
+    if (!b || size < 32 || memcmp(b, "DXBC", 4)) return 0;
+    size_t total = agdx_dxbc_u32(b + 24);
+    size_t chunks = agdx_dxbc_u32(b + 28);
+    if (total < 32 || total > size || chunks > (total - 32) / 4) return 0;
+    for (size_t i = 0; i < chunks; ++i) {
+        size_t off = agdx_dxbc_u32(b + 32 + 4*i);
+        if (off < 32 + 4*chunks || (off & 3) || off > total - 8) continue;
+        if (memcmp(b + off, "SHDR", 4) && memcmp(b + off, "SHEX", 4)) continue;
+        size_t bytes = agdx_dxbc_u32(b + off + 4);
+        if (bytes < 8 || (bytes & 3) || bytes > total - off - 8) continue;
+        const unsigned char *t = b + off + 8;
+        if ((agdx_dxbc_u32(t) >> 16) != 2) continue; /* geometry shader */
+        size_t words = agdx_dxbc_u32(t + 4);
+        if (words < 2 || words > bytes / 4) continue;
+        for (size_t k = 2; k < words;) {
+            uint32_t token = agdx_dxbc_u32(t + 4*k);
+            unsigned op = token & 0x7ffu;
+            size_t len = (token >> 24) & 0x7fu;
+            if (op == 0x35u) { /* CUSTOMDATA: length follows opcode */
+                if (words - k < 2) break;
+                len = agdx_dxbc_u32(t + 4*(k + 1));
+                if (len < 2) break;
+            }
+            if (!len || len > words - k) break;
+            if (op == 0x5du) /* dcl_inputPrimitive, POINT = 1 */
+                return len == 1 && ((token >> 11) & 0x3fu) == 1;
+            k += len;
+        }
+    }
+    return 0;
+}
+
+#ifndef AGDX_D3D10_PARSER_ONLY
+/* Tag the COM shader itself, avoiding stale pointers after Release and any
+ * need to keep references to shaders. This GUID is local to Arcade GDX. */
+static const GUID agdx_point_shader_tag = {
+    0x72aef884, 0x7ae2, 0x48ae, {0xa8,0x24,0x9c,0x4f,0x37,0x2d,0x6e,0x40}
+};
+
+typedef HRESULT (STDMETHODCALLTYPE *agdx_create_gs_t)(ID3D10Device *, const void *, SIZE_T, ID3D10GeometryShader **);
+typedef void (STDMETHODCALLTYPE *agdx_draw_instanced_t)(ID3D10Device *, UINT, UINT, UINT, UINT);
+
+typedef struct {
+    const ID3D10DeviceVtbl *vtable;
+    agdx_create_gs_t create;
+    agdx_draw_instanced_t draw;
+} agdx_point_hooks;
+
+/* Each distinct vtable retains its own originals. Devices sharing a vtable
+ * (including DXUT probe devices) must not overwrite those originals. */
+static SRWLOCK agdx_point_lock = SRWLOCK_INIT;
+static agdx_point_hooks agdx_point_tables[32];
+static unsigned agdx_point_table_count;
+static volatile LONG agdx_point_logged, agdx_point_shader_logged;
+
+/* Call under the lock. Entries are never removed; no COM object is retained. */
+static agdx_point_hooks *agdx_point_find(const ID3D10DeviceVtbl *vt)
+{
+    for (unsigned i = 0; i < agdx_point_table_count; ++i)
+        if (agdx_point_tables[i].vtable == vt) return &agdx_point_tables[i];
+    return NULL;
+}
+
+static HRESULT STDMETHODCALLTYPE agdx_h_create_gs(ID3D10Device *dev,
+    const void *code, SIZE_T size, ID3D10GeometryShader **out)
+{
+    AcquireSRWLockShared(&agdx_point_lock);
+    agdx_point_hooks *entry = agdx_point_find(dev->lpVtbl);
+    agdx_create_gs_t original = entry ? entry->create : NULL;
+    ReleaseSRWLockShared(&agdx_point_lock);
+    if (!original) return E_UNEXPECTED; /* invariant: a hooked table has an entry */
+    HRESULT hr = original(dev, code, size, out);
+    if (SUCCEEDED(hr) && out && *out && agdx_shader_takes_points(code, size)) {
+        const UINT marker = 1;
+        if (SUCCEEDED(ID3D10GeometryShader_SetPrivateData(*out, &agdx_point_shader_tag,
+                                                        sizeof marker, &marker)) &&
+            InterlockedCompareExchange(&agdx_point_shader_logged, 1, 0) == 0)
+            hlog("video: D3D10 point fix: first point-input geometry shader detected");
+    }
+    return hr;
+}
+
+static void STDMETHODCALLTYPE agdx_h_draw_instanced(ID3D10Device *dev,
+    UINT vertices, UINT instances, UINT first_vertex, UINT first_instance)
+{
+    AcquireSRWLockShared(&agdx_point_lock);
+    agdx_point_hooks *entry = agdx_point_find(dev->lpVtbl);
+    agdx_draw_instanced_t original = entry ? entry->draw : NULL;
+    ReleaseSRWLockShared(&agdx_point_lock);
+    if (!original) return; /* invariant: a hooked table has an entry */
+
+    D3D10_PRIMITIVE_TOPOLOGY topology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    UINT marker = 0;
+    if (vertices == 4) ID3D10Device_IAGetPrimitiveTopology(dev, &topology);
+    if (topology == D3D10_PRIMITIVE_TOPOLOGY_LINELIST_ADJ) {
+        ID3D10GeometryShader *gs = NULL;
+        ID3D10Device_GSGetShader(dev, &gs);
+        if (gs) {
+            UINT size = sizeof marker;
+            if (FAILED(ID3D10GeometryShader_GetPrivateData(gs, &agdx_point_shader_tag,
+                                                           &size, &marker)) || size != sizeof marker)
+                marker = 0;
+            ID3D10GeometryShader_Release(gs);
+        }
+    }
+    if (marker != 1) {
+        original(dev, vertices, instances, first_vertex, first_instance);
+        return;
+    }
+    if (InterlockedCompareExchange(&agdx_point_logged, 1, 0) == 0)
+        hlog("video: D3D10 point fix: corrected first 2D DrawInstanced (issue #40)");
+    ID3D10Device_IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+    original(dev, 1, instances, first_vertex, first_instance);
+    ID3D10Device_IASetPrimitiveTopology(dev, topology);
+}
+
+/* Patch a slot only after VirtualProtect succeeds. COM vtables are normally
+ * read-only; the previous protection is restored even on the failure path. */
+static int agdx_point_write(void **slot, void *expected, void *replacement)
+{
+    DWORD old, ignored;
+    if (!VirtualProtect(slot, sizeof *slot, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    void *previous = InterlockedCompareExchangePointer((PVOID volatile *)slot,
+                                                       replacement, expected);
+    if (!VirtualProtect(slot, sizeof *slot, old, &ignored))
+        hlog("video: D3D10 point fix: could not restore vtable protection");
+    return previous == expected;
+}
+
+static void agdx_hook_d3d10_points(void *device)
+{
+    if (!device || !cfg_int("Video", "D3D10PointFix", 1)) return;
+    ID3D10Device *dev = (ID3D10Device *)device;
+    const ID3D10DeviceVtbl *vt = dev->lpVtbl;
+    int installed = 0, failed = 0;
+    AcquireSRWLockExclusive(&agdx_point_lock);
+    if (!agdx_point_find(vt)) {
+        if (agdx_point_table_count == sizeof agdx_point_tables / sizeof agdx_point_tables[0] ||
+            vt->CreateGeometryShader == agdx_h_create_gs || vt->DrawInstanced == agdx_h_draw_instanced) {
+            failed = 1;
+        } else {
+            agdx_point_hooks *entry = &agdx_point_tables[agdx_point_table_count++];
+            entry->vtable = vt;
+            entry->create = vt->CreateGeometryShader;
+            entry->draw = vt->DrawInstanced;
+            /* Use named SDK members, not hardcoded vtable indexes. The base
+             * ID3D10Device ABI is also the prefix of ID3D10Device1. */
+            if (agdx_point_write((void **)&vt->CreateGeometryShader,
+                                 (void *)entry->create, (void *)agdx_h_create_gs)) {
+                if (agdx_point_write((void **)&vt->DrawInstanced,
+                                     (void *)entry->draw, (void *)agdx_h_draw_instanced))
+                    installed = 1;
+                else
+                    failed = 1; /* keep entry; shader hook remains safe */
+            } else {
+                --agdx_point_table_count;
+                failed = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&agdx_point_lock);
+    if (installed) hlog("video: D3D10 point fix: hooks installed (issue #40)");
+    if (failed) hlog("video: D3D10 point fix: could not install both hooks");
+}
+/* Also see the device passed to D3DX effects, before the first effect loads
+ * its shaders. This covers the path used by windowsloader's original fix.
+ * Opaque parameters preserve the D3DX ABI without a legacy SDK dependency. */
+typedef HRESULT (WINAPI *agdx_effect_a_t)(const char *, const void *, void *,
+    const char *, UINT, UINT, ID3D10Device *, void *, void *, void **, void **, HRESULT *);
+typedef HRESULT (WINAPI *agdx_effect_w_t)(const wchar_t *, const void *, void *,
+    const char *, UINT, UINT, ID3D10Device *, void *, void *, void **, void **, HRESULT *);
+static agdx_effect_a_t o_D3DX10CreateEffectFromFileA;
+static agdx_effect_w_t o_D3DX10CreateEffectFromFileW;
+static HRESULT WINAPI h_D3DX10CreateEffectFromFileA(const char *file, const void *defines,
+    void *include, const char *profile, UINT flags, UINT fx_flags, ID3D10Device *dev,
+    void *pool, void *pump, void **out, void **errors, HRESULT *result)
+{
+    agdx_hook_d3d10_points(dev);
+    return o_D3DX10CreateEffectFromFileA(file, defines, include, profile, flags, fx_flags,
+                                        dev, pool, pump, out, errors, result);
+}
+static HRESULT WINAPI h_D3DX10CreateEffectFromFileW(const wchar_t *file, const void *defines,
+    void *include, const char *profile, UINT flags, UINT fx_flags, ID3D10Device *dev,
+    void *pool, void *pump, void **out, void **errors, HRESULT *result)
+{
+    agdx_hook_d3d10_points(dev);
+    return o_D3DX10CreateEffectFromFileW(file, defines, include, profile, flags, fx_flags,
+                                        dev, pool, pump, out, errors, result);
+}
+#endif /* AGDX_D3D10_PARSER_ONLY */
+#endif /* AGDX_D3D10_POINT_FIX_H */
+
+
 int iat_hook_quiet(HMODULE mod, const char *dll, const char *func, void *repl, void **orig);  // hook.c
 
 #define GAME_W 1360
@@ -491,6 +711,7 @@ static HRESULT WINAPI h_D3D10CreateDeviceAndSwapChain(void *a, UINT t, HMODULE s
         r = o_D3D10CreateDeviceAndSwapChain(a, t, sw, fl, sdk, d, sc, dev);
     }
     if (SUCCEEDED(r) && sc && *sc) { hook_swapchain(*sc); cover_monitor(); }
+    if (SUCCEEDED(r) && dev && *dev) agdx_hook_d3d10_points(*dev);
     return r;
 }
 static HRESULT WINAPI h_D3D10CreateDeviceAndSwapChain1(void *a, UINT t, HMODULE sw, UINT fl, UINT lvl, UINT sdk,
@@ -502,6 +723,7 @@ static HRESULT WINAPI h_D3D10CreateDeviceAndSwapChain1(void *a, UINT t, HMODULE 
         r = o_D3D10CreateDeviceAndSwapChain1(a, t, sw, fl, lvl, sdk, d, sc, dev);
     }
     if (SUCCEEDED(r) && sc && *sc) { hook_swapchain(*sc); cover_monitor(); }
+    if (SUCCEEDED(r) && dev && *dev) agdx_hook_d3d10_points(*dev);
     return r;
 }
 
@@ -525,8 +747,13 @@ static HRESULT WINAPI h_D3D10CreateDevice(void *a, UINT t, HMODULE sw, UINT fl, 
     static int n; if (n++ < 12) hlog("video: D3D10CreateDevice(tipo %u, flags %x) = 0x%08lx", t, fl, (unsigned long)r);
     if (FAILED(r) && t == DRV_HARDWARE && cfg_int("Video", "WarpFallback", 1)) {
         HRESULT w = o_D3D10CreateDevice(NULL, DRV_WARP, NULL, fl, sdk, dev);
-        if (SUCCEEDED(w)) { warp_note(r); return w; }
+        if (SUCCEEDED(w)) {
+            warp_note(r);
+            if (dev && *dev) agdx_hook_d3d10_points(*dev);
+            return w;
+        }
     }
+    if (SUCCEEDED(r) && dev && *dev) agdx_hook_d3d10_points(*dev);
     return r;
 }
 static HRESULT WINAPI h_D3D10CreateDevice1(void *a, UINT t, HMODULE sw, UINT fl, UINT lvl, UINT sdk, void **dev) {
@@ -534,8 +761,13 @@ static HRESULT WINAPI h_D3D10CreateDevice1(void *a, UINT t, HMODULE sw, UINT fl,
     static int n; if (n++ < 12) hlog("video: D3D10CreateDevice1(tipo %u, nivel %x) = 0x%08lx", t, lvl, (unsigned long)r);
     if (FAILED(r) && t == DRV_HARDWARE && cfg_int("Video", "WarpFallback", 1)) {
         HRESULT w = o_D3D10CreateDevice1(NULL, DRV_WARP, NULL, fl, lvl, sdk, dev);
-        if (SUCCEEDED(w)) { warp_note(r); return w; }
+        if (SUCCEEDED(w)) {
+            warp_note(r);
+            if (dev && *dev) agdx_hook_d3d10_points(*dev);
+            return w;
+        }
     }
+    if (SUCCEEDED(r) && dev && *dev) agdx_hook_d3d10_points(*dev);
     return r;
 }
 static int (WINAPI *o_MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
@@ -555,6 +787,8 @@ static FARPROC WINAPI h_GetProcAddress(HMODULE m, LPCSTR name) {
     WRAP(D3D10CreateDeviceAndSwapChain1, D3D10DevSwap1_t)
     WRAP(D3D10CreateDevice, D3D10Dev_t)
     WRAP(D3D10CreateDevice1, D3D10Dev1_t)
+    WRAP(D3DX10CreateEffectFromFileA, agdx_effect_a_t)
+    WRAP(D3DX10CreateEffectFromFileW, agdx_effect_w_t)
 #undef WRAP
     return p;
 }
@@ -629,6 +863,14 @@ void video_hooks(HMODULE exe) {
                    (void **)&o_D3D10CreateDeviceAndSwapChain);
     iat_hook_quiet(exe, "d3d10_1.dll", "D3D10CreateDeviceAndSwapChain1", (void *)h_D3D10CreateDeviceAndSwapChain1,
                    (void **)&o_D3D10CreateDeviceAndSwapChain1);
+    iat_hook_quiet(exe, "d3d10.dll", "D3D10CreateDevice", (void *)h_D3D10CreateDevice,
+                   (void **)&o_D3D10CreateDevice);
+    iat_hook_quiet(exe, "d3d10_1.dll", "D3D10CreateDevice1", (void *)h_D3D10CreateDevice1,
+                   (void **)&o_D3D10CreateDevice1);
+    iat_hook_quiet(exe, "d3dx10_43.dll", "D3DX10CreateEffectFromFileA",
+                   (void *)h_D3DX10CreateEffectFromFileA, (void **)&o_D3DX10CreateEffectFromFileA);
+    iat_hook_quiet(exe, "d3dx10_43.dll", "D3DX10CreateEffectFromFileW",
+                   (void *)h_D3DX10CreateEffectFromFileW, (void **)&o_D3DX10CreateEffectFromFileW);
     iat_hook_quiet(exe, "USER32.dll", "SetWindowPos", (void *)h_SetWindowPos, (void **)&o_SetWindowPos);
     iat_hook_quiet(exe, "USER32.dll", "SetWindowLongW", (void *)h_SetWindowLongW, (void **)&o_SetWindowLongW);
     iat_hook_quiet(exe, "USER32.dll", "SetWindowLongA", (void *)h_SetWindowLongA, (void **)&o_SetWindowLongA);
